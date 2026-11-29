@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Configurable wallpaper with a solid color or PNG image. Images support
+  cover, contain, stretch, center, and tile fitting, with a fallback color for
+  letterboxed areas and failed loads. Wallpaper changes apply on config reload,
+  and the default is the color `#101b2d`.
+- **Open Windows** entries show a small stylized window preview with the
+  application icon above it, plus the application name and window title.
+- `Alt+Tab` opens **Open Windows** and cycles forward through windows;
+  `Alt+Shift+Tab` cycles backwards. Releasing Alt focuses the selected window.
+- `switcher` Lua action for the window switcher, with built-in Alt+Tab
+  fallbacks for existing configs.
 - Built-in launcher overlay, bound to `Super+Tab` by default, combining
   application search with a dock-style list of open windows.
 - **Open Windows** tab lists every open window and focuses a window when
@@ -27,11 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   launcher.
 - Application icons are loaded from PNG files referenced by `.desktop` entries,
   with a colored-initial fallback for applications without a usable PNG.
-- `launcher` Lua action for opening or closing the launcher. Existing configs
-  without the binding can still use the built-in `Super+Tab` fallback.
-- Launcher rendering uses Cairo for the panel, text, icons, and badges. Cairo
-  is now a build dependency.
+- `launcher` Lua action for opening the launcher. Existing configs without the
+  binding can still use the built-in `Super+Tab` fallback.
+- Launcher rendering uses Cairo for the panel, text, icons, and badges.
+  Wallpaper rendering uses Cairo as well.
 - Terminal desktop entries are launched through `foot -e`.
+
+### Changed
+
+- `Super+Tab` now only opens the launcher. It no longer toggles or closes an
+  open launcher; use Esc or click outside the panel to close it.
+- The launcher's Open Windows tab keeps the existing alphabetical order, so
+  Alt+Tab cycles windows alphabetically rather than by most-recent use.
 
 ## [0.3.2] - 2026-11-15
 

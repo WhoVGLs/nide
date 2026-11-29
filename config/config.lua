@@ -6,11 +6,22 @@
 --
 -- Modifiers: shift, ctrl, alt, super (can be combined with +).
 -- Actions  : spawn (run a command), close, maximize, fullscreen, launcher,
---            quit.
+--            switcher, quit.
 --
 -- nide.maximize_margin sets the gap in pixels around maximized and snapped
 -- windows. Fullscreen always fills the output. Default: 8.
 nide.maximize_margin = 8
+
+-- Wallpaper. The default is a solid dark blue. Use a color, a PNG image, or
+-- a table with both (the color fills letterboxed areas and acts as fallback).
+--
+-- nide.wallpaper = "#101b2d"
+-- nide.wallpaper = "/home/me/Pictures/wallpaper.png"
+-- nide.wallpaper = {
+--     image = "~/Pictures/wallpaper.png",
+--     color = "#101b2d",
+--     fit = "cover", -- cover, contain, stretch, center, or tile
+-- }
 
 -- Replace with your favorite Wayland terminal: foot, kitty, alacritty, etc.
 local terminal = "dolphin"
@@ -32,6 +43,11 @@ nide.bind("super+s", "fullscreen")
 -- Super+Tab opens the built-in launcher. Search applications, or switch
 -- between open windows using the tabs.
 nide.bind("super+tab", "launcher")
+
+-- Alt+Tab opens the launcher on Open Windows and cycles through windows.
+-- Release Alt to focus the selected window; Alt+Shift+Tab cycles backwards.
+nide.bind("alt+tab", "switcher")
+nide.bind("alt+shift+tab", "switcher")
 
 -- Optional: quit the compositor.
 nide.bind("super+shift+q", "quit")

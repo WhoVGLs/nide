@@ -71,6 +71,7 @@
 	(NIDE_LAUNCHER_COLS * NIDE_LAUNCHER_ROWS)
 #define NIDE_LAUNCHER_QUERY_MAX 63
 #define NIDE_LAUNCHER_ICON_CACHE 64
+#define NIDE_WALLPAPER_COLOR_DEFAULT "#101b2d"
 
 struct nide_launcher_icon {
 	char path[512];
@@ -87,7 +88,16 @@ enum nide_action {
 	NIDE_ACTION_MAXIMIZE,
 	NIDE_ACTION_FULLSCREEN,
 	NIDE_ACTION_LAUNCHER,
+	NIDE_ACTION_SWITCHER,
 	NIDE_ACTION_QUIT,
+};
+
+enum nide_wallpaper_fit {
+	NIDE_WALLPAPER_COVER,
+	NIDE_WALLPAPER_CONTAIN,
+	NIDE_WALLPAPER_STRETCH,
+	NIDE_WALLPAPER_CENTER,
+	NIDE_WALLPAPER_TILE,
 };
 
 enum nide_launcher_mode {
@@ -124,10 +134,17 @@ struct nide_bind {
 	char combo[64];
 };
 
+struct nide_wallpaper {
+	float color[4];
+	char image[PATH_MAX];
+	enum nide_wallpaper_fit fit;
+};
+
 struct nide_config {
 	struct nide_bind binds[MAX_BINDS];
 	int nbinds;
 	int maximize_margin;
+	struct nide_wallpaper wallpaper;
 };
 
 struct nide_server;
@@ -156,6 +173,7 @@ struct nide_launcher_item {
 struct nide_launcher {
 	bool open;
 	bool apps_loaded;
+	bool switcher_active;
 	enum nide_launcher_mode mode;
 	char query[NIDE_LAUNCHER_QUERY_MAX + 1];
 
@@ -253,6 +271,9 @@ struct nide_server {
 	struct wlr_box snap_gauge_box;
 	bool snap_gauge_visible;
 
+	struct wlr_scene_tree *background_tree;
+	cairo_surface_t *wallpaper_image;
+
 	struct wlr_scene_tree *launcher_tree;
 	struct wlr_scene_buffer *launcher_scene_buffer;
 	struct nide_launcher launcher;
@@ -274,6 +295,8 @@ struct nide_output {
 	struct wl_list link;
 	struct nide_server *server;
 	struct wlr_output *wlr_output;
+	struct wlr_scene_rect *background_rect;
+	struct wlr_scene_buffer *background_image;
 	struct wl_listener frame;
 	struct wl_listener request_state;
 	struct wl_listener destroy;
@@ -335,6 +358,10 @@ static void decoration_apply(struct nide_toplevel *toplevel);
 static void toplevel_capture_floating(struct nide_toplevel *toplevel);
 static void toplevel_reapply_state(struct nide_toplevel *toplevel);
 static void drag_overlay_hide(struct nide_server *server);
+static void wallpaper_apply_config(struct nide_server *server);
+static void wallpaper_init(struct nide_server *server);
+static void wallpaper_output_update(struct nide_server *server,
+		struct nide_output *output);
 static void launcher_init(struct nide_server *server);
 static void launcher_open(struct nide_server *server);
 static void launcher_close(struct nide_server *server);
@@ -348,6 +375,9 @@ static void launcher_handle_click(struct nide_server *server, uint32_t button);
 static void launcher_handle_release(struct nide_server *server);
 static void launcher_handle_axis(struct nide_server *server,
 		struct wlr_pointer_axis_event *event);
+static void launcher_switcher_step(struct nide_server *server,
+		int direction);
+static void launcher_switcher_finish(struct nide_server *server);
 
 /* ------------------------------------------------------------------------- */
 /* Lua configuration                                                         */
@@ -407,6 +437,19 @@ static bool parse_combo(const char *combo, uint32_t *mods_out,
 	return true;
 }
 
+static bool keysym_is_tab(xkb_keysym_t sym) {
+	return sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab ||
+		xkb_keysym_to_lower(sym) == XKB_KEY_Tab ||
+		xkb_keysym_to_lower(sym) == XKB_KEY_ISO_Left_Tab;
+}
+
+static bool keysym_matches_bind(xkb_keysym_t bound, xkb_keysym_t actual) {
+	if (xkb_keysym_to_lower(bound) == xkb_keysym_to_lower(actual)) {
+		return true;
+	}
+	return keysym_is_tab(bound) && keysym_is_tab(actual);
+}
+
 static bool bind_set(struct nide_config *cfg, const char *combo,
 		const char *action, const char *arg, char *err, size_t errsz) {
 	uint32_t mods;
@@ -434,12 +477,15 @@ static bool bind_set(struct nide_config *cfg, const char *combo,
 		act = NIDE_ACTION_FULLSCREEN;
 	} else if (strcmp(action, "launcher") == 0) {
 		act = NIDE_ACTION_LAUNCHER;
+	} else if (strcmp(action, "switcher") == 0) {
+		act = NIDE_ACTION_SWITCHER;
 	} else if (strcmp(action, "quit") == 0) {
 		act = NIDE_ACTION_QUIT;
 	} else {
 		snprintf(err, errsz,
 			"unknown action: '%s' "
-			"(use spawn/close/maximize/fullscreen/launcher/quit)",
+			"(use spawn/close/maximize/fullscreen/launcher/"
+			"switcher/quit)",
 			action);
 		return false;
 	}
@@ -469,14 +515,225 @@ static bool bind_set(struct nide_config *cfg, const char *combo,
 	return true;
 }
 
+static bool wallpaper_parse_color(const char *text, float color[4]) {
+	if (text == NULL) {
+		return false;
+	}
+	if (*text == '#') {
+		text++;
+	}
+
+	size_t len = strlen(text);
+	if (len != 6 && len != 8) {
+		return false;
+	}
+
+	unsigned int values[4] = { 0, 0, 0, 255 };
+	for (size_t i = 0; i < len / 2; i++) {
+		unsigned int value = 0;
+		for (int j = 0; j < 2; j++) {
+			unsigned char c = (unsigned char)text[i * 2 + j];
+			unsigned int digit;
+			if (c >= '0' && c <= '9') {
+				digit = c - '0';
+			} else if (c >= 'a' && c <= 'f') {
+				digit = c - 'a' + 10;
+			} else if (c >= 'A' && c <= 'F') {
+				digit = c - 'A' + 10;
+			} else {
+				return false;
+			}
+			value = value * 16 + digit;
+		}
+		values[i] = value;
+	}
+
+	for (int i = 0; i < 4; i++) {
+		color[i] = values[i] / 255.0f;
+	}
+	return true;
+}
+
+static void wallpaper_defaults(struct nide_wallpaper *wallpaper) {
+	memset(wallpaper, 0, sizeof(*wallpaper));
+	wallpaper->fit = NIDE_WALLPAPER_COVER;
+	if (!wallpaper_parse_color(NIDE_WALLPAPER_COLOR_DEFAULT,
+			wallpaper->color)) {
+		wallpaper->color[0] = 0.06;
+		wallpaper->color[1] = 0.10;
+		wallpaper->color[2] = 0.17;
+		wallpaper->color[3] = 1.0;
+	}
+}
+
+static bool wallpaper_parse_fit(const char *text,
+		enum nide_wallpaper_fit *fit) {
+	if (strcmp(text, "cover") == 0) {
+		*fit = NIDE_WALLPAPER_COVER;
+	} else if (strcmp(text, "contain") == 0) {
+		*fit = NIDE_WALLPAPER_CONTAIN;
+	} else if (strcmp(text, "stretch") == 0) {
+		*fit = NIDE_WALLPAPER_STRETCH;
+	} else if (strcmp(text, "center") == 0) {
+		*fit = NIDE_WALLPAPER_CENTER;
+	} else if (strcmp(text, "tile") == 0) {
+		*fit = NIDE_WALLPAPER_TILE;
+	} else {
+		return false;
+	}
+	return true;
+}
+
+static const char *wallpaper_fit_name(enum nide_wallpaper_fit fit) {
+	switch (fit) {
+	case NIDE_WALLPAPER_COVER: return "cover";
+	case NIDE_WALLPAPER_CONTAIN: return "contain";
+	case NIDE_WALLPAPER_STRETCH: return "stretch";
+	case NIDE_WALLPAPER_CENTER: return "center";
+	case NIDE_WALLPAPER_TILE: return "tile";
+	}
+	return "cover";
+}
+
+static void wallpaper_resolve_image(const char *config_path,
+		const char *image, char *out, size_t outsz) {
+	if (image[0] == '~' && (image[1] == '/' || image[1] == '\0')) {
+		const char *home = getenv("HOME");
+		snprintf(out, outsz, "%s%s",
+			home != NULL ? home : "", image + 1);
+		return;
+	}
+	if (image[0] == '/') {
+		snprintf(out, outsz, "%s", image);
+		return;
+	}
+
+	char dir[PATH_MAX];
+	snprintf(dir, sizeof(dir), "%s", config_path);
+	char *slash = strrchr(dir, '/');
+	if (slash == NULL) {
+		snprintf(dir, sizeof(dir), ".");
+	} else if (slash == dir) {
+		dir[1] = '\0';
+	} else {
+		*slash = '\0';
+	}
+
+	size_t dir_len = strlen(dir);
+	size_t image_len = strlen(image);
+	if (dir_len + 1 + image_len >= outsz) {
+		out[0] = '\0';
+		return;
+	}
+	memcpy(out, dir, dir_len);
+	out[dir_len] = '/';
+	memcpy(out + dir_len + 1, image, image_len + 1);
+}
+
+static bool config_load_wallpaper(lua_State *L, struct nide_config *cfg,
+		const char *config_path, char *err, size_t errsz) {
+	char color_text[32] = "";
+	char image[PATH_MAX] = "";
+	char fit_text[32] = "";
+
+	lua_getfield(L, -1, "wallpaper");
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		return true;
+	}
+
+	if (lua_type(L, -1) == LUA_TSTRING) {
+		const char *value = lua_tostring(L, -1);
+		if (value[0] == '#') {
+			snprintf(color_text, sizeof(color_text), "%s", value);
+		} else {
+			snprintf(image, sizeof(image), "%s", value);
+		}
+	} else if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "color");
+		if (!lua_isnil(L, -1)) {
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				snprintf(err, errsz,
+					"nide.wallpaper.color must be a string");
+				lua_pop(L, 2);
+				return false;
+			}
+			snprintf(color_text, sizeof(color_text), "%s",
+				lua_tostring(L, -1));
+		}
+		lua_pop(L, 1);
+
+		lua_getfield(L, -1, "image");
+		if (!lua_isnil(L, -1)) {
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				snprintf(err, errsz,
+					"nide.wallpaper.image must be a string");
+				lua_pop(L, 2);
+				return false;
+			}
+			snprintf(image, sizeof(image), "%s",
+				lua_tostring(L, -1));
+		}
+		lua_pop(L, 1);
+
+		lua_getfield(L, -1, "fit");
+		if (!lua_isnil(L, -1)) {
+			if (lua_type(L, -1) != LUA_TSTRING) {
+				snprintf(err, errsz,
+					"nide.wallpaper.fit must be a string");
+				lua_pop(L, 2);
+				return false;
+			}
+			snprintf(fit_text, sizeof(fit_text), "%s",
+				lua_tostring(L, -1));
+		}
+		lua_pop(L, 1);
+	} else {
+		snprintf(err, errsz,
+			"nide.wallpaper must be a color string, an image path, "
+			"or a table");
+		lua_pop(L, 1);
+		return false;
+	}
+	lua_pop(L, 1);
+
+	if (color_text[0] != '\0' &&
+			!wallpaper_parse_color(color_text, cfg->wallpaper.color)) {
+		snprintf(err, errsz,
+			"invalid wallpaper color '%s' (use #RRGGBB or #RRGGBBAA)",
+			color_text);
+		return false;
+	}
+
+	if (image[0] != '\0') {
+		wallpaper_resolve_image(config_path, image,
+			cfg->wallpaper.image,
+			sizeof(cfg->wallpaper.image));
+	}
+
+	if (fit_text[0] != '\0' &&
+			!wallpaper_parse_fit(fit_text, &cfg->wallpaper.fit)) {
+		snprintf(err, errsz,
+			"invalid wallpaper fit '%s' "
+			"(use cover/contain/stretch/center/tile)",
+			fit_text);
+		return false;
+	}
+
+	return true;
+}
+
 static void config_defaults(struct nide_config *cfg) {
 	char err[256];
 	cfg->maximize_margin = NIDE_MAXIMIZE_MARGIN_DEFAULT;
+	wallpaper_defaults(&cfg->wallpaper);
 	bind_set(cfg, "super+w", "spawn", "foot", err, sizeof(err));
 	bind_set(cfg, "super+c", "close", NULL, err, sizeof(err));
 	bind_set(cfg, "super+m", "maximize", NULL, err, sizeof(err));
 	bind_set(cfg, "super+s", "fullscreen", NULL, err, sizeof(err));
 	bind_set(cfg, "super+tab", "launcher", NULL, err, sizeof(err));
+	bind_set(cfg, "alt+tab", "switcher", NULL, err, sizeof(err));
+	bind_set(cfg, "alt+shift+tab", "switcher", NULL, err, sizeof(err));
 	bind_set(cfg, "super+shift+q", "quit", NULL, err, sizeof(err));
 }
 
@@ -520,6 +777,7 @@ static int l_nide_log(lua_State *L) {
 static bool config_load(const char *path, struct nide_config *cfg,
 		char *err, size_t errsz) {
 	cfg->maximize_margin = NIDE_MAXIMIZE_MARGIN_DEFAULT;
+	wallpaper_defaults(&cfg->wallpaper);
 
 	lua_State *L = luaL_newstate();
 	if (L == NULL) {
@@ -571,6 +829,12 @@ static bool config_load(const char *path, struct nide_config *cfg,
 				return false;
 			}
 			cfg->maximize_margin = margin;
+		}
+		lua_pop(L, 1);
+
+		if (!config_load_wallpaper(L, cfg, path, err, errsz)) {
+			lua_close(L);
+			return false;
 		}
 	}
 
@@ -659,6 +923,7 @@ static void config_reload(struct nide_server *server) {
 
 	int previous_margin = server->config.maximize_margin;
 	server->config = config;
+	wallpaper_apply_config(server);
 
 	if (config.maximize_margin != previous_margin) {
 		struct nide_toplevel *toplevel;
@@ -2055,6 +2320,213 @@ static struct wlr_buffer *nide_cairo_buffer_create(
 	return &buffer->base;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Wallpaper                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static void wallpaper_paint_image(cairo_t *cr, cairo_surface_t *image,
+		int width, int height, enum nide_wallpaper_fit fit) {
+	int image_width = cairo_image_surface_get_width(image);
+	int image_height = cairo_image_surface_get_height(image);
+	if (image_width < 1 || image_height < 1) {
+		return;
+	}
+
+	cairo_save(cr);
+	cairo_rectangle(cr, 0, 0, width, height);
+	cairo_clip(cr);
+
+	if (fit == NIDE_WALLPAPER_TILE) {
+		cairo_pattern_t *pattern =
+			cairo_pattern_create_for_surface(image);
+		cairo_pattern_set_extend(pattern, CAIRO_EXTEND_REPEAT);
+		cairo_pattern_set_filter(pattern, CAIRO_FILTER_GOOD);
+		cairo_set_source(cr, pattern);
+		cairo_paint(cr);
+		cairo_pattern_destroy(pattern);
+		cairo_restore(cr);
+		return;
+	}
+
+	if (fit == NIDE_WALLPAPER_CENTER) {
+		cairo_set_source_surface(cr, image,
+			(width - image_width) / 2.0,
+			(height - image_height) / 2.0);
+		cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+		cairo_paint(cr);
+		cairo_restore(cr);
+		return;
+	}
+
+	double scale_x = width / (double)image_width;
+	double scale_y = height / (double)image_height;
+	if (fit == NIDE_WALLPAPER_COVER) {
+		double scale = scale_x > scale_y ? scale_x : scale_y;
+		scale_x = scale;
+		scale_y = scale;
+	} else if (fit == NIDE_WALLPAPER_CONTAIN) {
+		double scale = scale_x < scale_y ? scale_x : scale_y;
+		scale_x = scale;
+		scale_y = scale;
+	}
+
+	double draw_width = image_width * scale_x;
+	double draw_height = image_height * scale_y;
+	cairo_translate(cr, (width - draw_width) / 2.0,
+		(height - draw_height) / 2.0);
+	cairo_scale(cr, scale_x, scale_y);
+	cairo_set_source_surface(cr, image, 0, 0);
+	cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+	cairo_paint(cr);
+	cairo_restore(cr);
+}
+
+static void wallpaper_reload_image(struct nide_server *server) {
+	if (server->wallpaper_image != NULL) {
+		cairo_surface_destroy(server->wallpaper_image);
+		server->wallpaper_image = NULL;
+	}
+
+	const char *path = server->config.wallpaper.image;
+	if (path[0] == '\0') {
+		return;
+	}
+
+	cairo_surface_t *image = cairo_image_surface_create_from_png(path);
+	if (cairo_surface_status(image) != CAIRO_STATUS_SUCCESS) {
+		wlr_log(WLR_ERROR,
+			"wallpaper: failed to load image %s; using color",
+			path);
+		cairo_surface_destroy(image);
+		return;
+	}
+
+	server->wallpaper_image = image;
+	wlr_log(WLR_INFO, "wallpaper image loaded: %s", path);
+}
+
+static void wallpaper_output_update(struct nide_server *server,
+		struct nide_output *output) {
+	if (output->background_rect == NULL ||
+			output->background_image == NULL) {
+		return;
+	}
+
+	struct wlr_box box = {0};
+	wlr_output_layout_get_box(server->output_layout,
+		output->wlr_output, &box);
+	if (box.width <= 0 || box.height <= 0) {
+		wlr_scene_node_set_enabled(&output->background_rect->node,
+			false);
+		wlr_scene_node_set_enabled(&output->background_image->node,
+			false);
+		return;
+	}
+
+	wlr_scene_node_set_enabled(&output->background_rect->node, true);
+	wlr_scene_node_set_position(&output->background_rect->node,
+		box.x, box.y);
+	wlr_scene_rect_set_size(output->background_rect,
+		box.width, box.height);
+	wlr_scene_rect_set_color(output->background_rect,
+		server->config.wallpaper.color);
+
+	if (server->wallpaper_image == NULL) {
+		wlr_scene_buffer_set_buffer(output->background_image, NULL);
+		wlr_scene_node_set_enabled(&output->background_image->node,
+			false);
+		return;
+	}
+
+	int pixel_width = box.width;
+	int pixel_height = box.height;
+	wlr_output_effective_resolution(output->wlr_output,
+		&pixel_width, &pixel_height);
+	if (pixel_width < 1) {
+		pixel_width = box.width;
+	}
+	if (pixel_height < 1) {
+		pixel_height = box.height;
+	}
+
+	cairo_surface_t *surface = cairo_image_surface_create(
+		CAIRO_FORMAT_ARGB32, pixel_width, pixel_height);
+	if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+		cairo_surface_destroy(surface);
+		return;
+	}
+
+	cairo_t *cr = cairo_create(surface);
+	if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+		cairo_destroy(cr);
+		cairo_surface_destroy(surface);
+		return;
+	}
+	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0);
+	cairo_paint(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+	wallpaper_paint_image(cr, server->wallpaper_image,
+		pixel_width, pixel_height, server->config.wallpaper.fit);
+	cairo_destroy(cr);
+
+	struct wlr_buffer *buffer = nide_cairo_buffer_create(surface);
+	if (buffer == NULL) {
+		cairo_surface_destroy(surface);
+		return;
+	}
+
+	wlr_scene_buffer_set_buffer(output->background_image, buffer);
+	wlr_buffer_drop(buffer);
+	wlr_scene_buffer_set_filter_mode(output->background_image,
+		WLR_SCALE_FILTER_BILINEAR);
+	wlr_scene_buffer_set_dest_size(output->background_image,
+		box.width, box.height);
+	wlr_scene_node_set_position(&output->background_image->node,
+		box.x, box.y);
+	wlr_scene_node_set_enabled(&output->background_image->node, true);
+}
+
+static void wallpaper_output_create(struct nide_server *server,
+		struct nide_output *output) {
+	output->background_rect = wlr_scene_rect_create(
+		server->background_tree, 1, 1,
+		server->config.wallpaper.color);
+	output->background_image = wlr_scene_buffer_create(
+		server->background_tree, NULL);
+	wlr_scene_node_set_enabled(&output->background_image->node, false);
+	wallpaper_output_update(server, output);
+}
+
+static void wallpaper_output_destroy(struct nide_output *output) {
+	if (output->background_image != NULL) {
+		wlr_scene_node_destroy(&output->background_image->node);
+		output->background_image = NULL;
+	}
+	if (output->background_rect != NULL) {
+		wlr_scene_node_destroy(&output->background_rect->node);
+		output->background_rect = NULL;
+	}
+}
+
+static void wallpaper_apply_config(struct nide_server *server) {
+	if (server->background_tree == NULL) {
+		return;
+	}
+
+	wallpaper_reload_image(server);
+
+	struct nide_output *output;
+	wl_list_for_each(output, &server->outputs, link) {
+		wallpaper_output_update(server, output);
+	}
+}
+
+static void wallpaper_init(struct nide_server *server) {
+	server->background_tree = wlr_scene_tree_create(&server->scene->tree);
+	wallpaper_reload_image(server);
+}
+
 static const uint32_t launcher_palette[] = {
 	0x4f7cff, 0xe5484d, 0x30a46c, 0xf5a524,
 	0x9a5cf5, 0x00a2c7, 0xe05a9a, 0x6b7f99,
@@ -3093,6 +3565,208 @@ static bool launcher_scrollbar_thumb(struct nide_server *server,
 	return true;
 }
 
+static void launcher_draw_icon(cairo_t *cr, struct nide_server *server,
+		struct nide_launcher_item *item, double icon_cx, double icon_cy,
+		double icon_size) {
+	cairo_surface_t *surface =
+		launcher_icon_cache_get(server, item->icon);
+	if (surface != NULL) {
+		int source_width = cairo_image_surface_get_width(surface);
+		int source_height = cairo_image_surface_get_height(surface);
+		int source_max = source_width > source_height ?
+			source_width : source_height;
+		if (source_max > 0) {
+			double scale = icon_size / (double)source_max;
+			double draw_width = source_width * scale;
+			double draw_height = source_height * scale;
+			cairo_save(cr);
+			cairo_translate(cr, icon_cx - draw_width / 2.0,
+				icon_cy - draw_height / 2.0);
+			cairo_scale(cr, scale, scale);
+			cairo_set_source_surface(cr, surface, 0, 0);
+			cairo_pattern_set_filter(cairo_get_source(cr),
+				CAIRO_FILTER_GOOD);
+			cairo_paint(cr);
+			cairo_restore(cr);
+		}
+		return;
+	}
+
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, icon_cx, icon_cy, icon_size / 2.0, 0, 2 * M_PI);
+	launcher_set_color(cr, launcher_color_for_text(item->name), 0.92);
+	cairo_fill(cr);
+
+	char initials[3];
+	launcher_initials(item->name, initials);
+	launcher_set_font(cr, icon_size * 0.32, true);
+	launcher_set_color(cr, 0xffffff, 0.96);
+	cairo_text_extents_t extents;
+	cairo_text_extents(cr, initials, &extents);
+	cairo_move_to(cr, icon_cx - extents.x_advance / 2.0,
+		icon_cy - extents.height / 2.0 - extents.y_bearing);
+	cairo_show_text(cr, initials);
+}
+
+static void launcher_draw_window_item(cairo_t *cr, struct nide_server *server,
+		struct nide_launcher_item *item, int slot, bool selected) {
+	struct nide_launcher *launcher = &server->launcher;
+	int column = slot % NIDE_LAUNCHER_COLS;
+	int row = slot / NIDE_LAUNCHER_COLS;
+	double x = launcher->grid.x +
+		column * (launcher->tile_w + launcher->gap);
+	double y = launcher->grid.y +
+		row * (launcher->tile_h + launcher->gap);
+	double width = launcher->tile_w;
+	double height = launcher->tile_h;
+
+	if (height < 86) {
+		double icon_size = launcher->icon_size;
+		if (icon_size > height - 24) {
+			icon_size = height - 24;
+		}
+		if (icon_size < 16) {
+			icon_size = 16;
+		}
+		double icon_cx = x + width / 2.0;
+		double icon_cy = y + 6 + icon_size / 2.0;
+		launcher_draw_icon(cr, server, item, icon_cx, icon_cy,
+			icon_size);
+		launcher_draw_text(cr, item->name, x + 4,
+			icon_cy + icon_size / 2.0 + 15, width - 8, 11,
+			false, 1, selected ? 0xffffff : 0xd6e0ee,
+			selected ? 0.98 : 0.82);
+		return;
+	}
+
+	double icon_size = width * 0.25;
+	if (icon_size < 22) {
+		icon_size = 22;
+	}
+	if (icon_size > 34) {
+		icon_size = 34;
+	}
+	double icon_cx = x + width / 2.0;
+	double icon_y = y + 5;
+	double icon_cy = icon_y + icon_size / 2.0;
+
+	double card_width = width - 22;
+	if (card_width > 150) {
+		card_width = 150;
+	}
+	if (card_width < 32) {
+		card_width = 32;
+	}
+	double card_x = x + (width - card_width) / 2.0;
+	double card_y = icon_y + icon_size + 8;
+	double card_height = height - (card_y - y) - 32;
+	if (card_height < 30) {
+		card_height = 30;
+	}
+	if (card_height > 74) {
+		card_height = 74;
+	}
+	double card_bottom = card_y + card_height;
+	double name_y = card_bottom + 17;
+	double detail_y = name_y + 12;
+	bool show_detail = detail_y <= y + height - 2;
+
+	if (selected) {
+		launcher_rounded_rect(cr, x + 4, y + 2, width - 8,
+			card_bottom - y + 10, 14);
+		launcher_set_color(cr, 0x4f7cff, 0.13);
+		cairo_fill_preserve(cr);
+		launcher_set_color(cr, 0x7f9cff, 0.32);
+		cairo_set_line_width(cr, 1.0);
+		cairo_stroke(cr);
+	}
+
+	launcher_rounded_rect(cr, icon_cx - icon_size / 2.0 - 3,
+		icon_cy - icon_size / 2.0 - 3, icon_size + 6,
+		icon_size + 6, 9);
+	launcher_set_color(cr, 0xffffff, selected ? 0.10 : 0.05);
+	cairo_fill_preserve(cr);
+	launcher_set_color(cr, 0xffffff, selected ? 0.22 : 0.09);
+	cairo_set_line_width(cr, 1.0);
+	cairo_stroke(cr);
+	launcher_draw_icon(cr, server, item, icon_cx, icon_cy, icon_size);
+
+	launcher_rounded_rect(cr, card_x, card_y + 3, card_width,
+		card_height, 8);
+	launcher_set_color(cr, 0x000000, 0.28);
+	cairo_fill(cr);
+
+	launcher_rounded_rect(cr, card_x, card_y, card_width,
+		card_height, 8);
+	cairo_pattern_t *card_gradient = cairo_pattern_create_linear(
+		card_x, card_y, card_x, card_y + card_height);
+	cairo_pattern_add_color_stop_rgba(card_gradient, 0.0,
+		0.16, 0.21, 0.31, 0.97);
+	cairo_pattern_add_color_stop_rgba(card_gradient, 1.0,
+		0.07, 0.10, 0.16, 0.97);
+	cairo_set_source(cr, card_gradient);
+	cairo_fill_preserve(cr);
+	cairo_pattern_destroy(card_gradient);
+	launcher_set_color(cr, selected ? 0xa9c2ff : 0xffffff,
+		selected ? 0.78 : 0.16);
+	cairo_set_line_width(cr, selected ? 1.3 : 1.0);
+	cairo_stroke(cr);
+
+	double dot_y = card_y + 8;
+	uint32_t dot_colors[] = { 0xe6685f, 0xe7b04b, 0x61c26b };
+	for (int i = 0; i < 3; i++) {
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, card_x + 8 + i * 5, dot_y, 1.4,
+			0, 2 * M_PI);
+		launcher_set_color(cr, dot_colors[i], 0.78);
+		cairo_fill(cr);
+	}
+
+	if (card_width > 76) {
+		launcher_draw_text(cr, item->detail, card_x + 25,
+			card_y + 10.5, card_width - 31, 7, false, 0,
+			0xd7e2f2, selected ? 0.72 : 0.52);
+	}
+
+	cairo_move_to(cr, card_x + 6, card_y + 14.5);
+	cairo_line_to(cr, card_x + card_width - 6, card_y + 14.5);
+	launcher_set_color(cr, 0xffffff, 0.10);
+	cairo_set_line_width(cr, 1.0);
+	cairo_stroke(cr);
+
+	double line_widths[] = { 0.58, 0.78, 0.42 };
+	double line_y = card_y + 21;
+	uint32_t accent = launcher_color_for_text(item->name);
+	for (int i = 0; i < 3; i++) {
+		if (line_y + 3 > card_y + card_height - 5) {
+			break;
+		}
+		double line_width = (card_width - 16) * line_widths[i];
+		launcher_rounded_rect(cr, card_x + 8, line_y,
+			line_width, 3, 1.5);
+		if (i == 2) {
+			launcher_set_color(cr, accent, 0.55);
+		} else {
+			launcher_set_color(cr, 0xffffff,
+				i == 0 ? 0.24 : 0.13);
+		}
+		cairo_fill(cr);
+		line_y += 7;
+	}
+
+	launcher_draw_text(cr, item->name, x + 4, name_y,
+		width - 8, 12, false, 1,
+		selected ? 0xffffff : 0xd6e0ee,
+		selected ? 0.98 : 0.82);
+
+	if (show_detail) {
+		launcher_draw_text(cr, item->detail, x + 4, detail_y,
+			width - 8, 9, false, 1,
+			selected ? 0xc4d4ee : 0x94a4ba,
+			selected ? 0.78 : 0.52);
+	}
+}
+
 static void launcher_draw_item(cairo_t *cr, struct nide_server *server,
 		struct nide_launcher_item *item, int slot, bool selected) {
 	struct nide_launcher *launcher = &server->launcher;
@@ -3103,6 +3777,12 @@ static void launcher_draw_item(cairo_t *cr, struct nide_server *server,
 	double y = launcher->grid.y +
 		row * (launcher->tile_h + launcher->gap);
 	double width = launcher->tile_w;
+
+	if (launcher->mode == NIDE_LAUNCHER_WINDOWS) {
+		launcher_draw_window_item(cr, server, item, slot, selected);
+		return;
+	}
+
 	double icon_size = launcher->icon_size;
 	double icon_x = x + (width - icon_size) / 2.0;
 	double icon_y = y + 8;
@@ -3125,48 +3805,9 @@ static void launcher_draw_item(cairo_t *cr, struct nide_server *server,
 		cairo_pattern_destroy(glow);
 	}
 
-	cairo_surface_t *surface =
-		launcher_icon_cache_get(server, item->icon);
+	launcher_draw_icon(cr, server, item, icon_cx, icon_cy, icon_size);
+
 	cairo_text_extents_t extents;
-	if (surface != NULL) {
-		int source_width = cairo_image_surface_get_width(surface);
-		int source_height = cairo_image_surface_get_height(surface);
-		int source_max = source_width > source_height ?
-			source_width : source_height;
-		if (source_max > 0) {
-			double scale = icon_size / (double)source_max;
-			double draw_width = source_width * scale;
-			double draw_height = source_height * scale;
-			cairo_save(cr);
-			cairo_translate(cr, icon_cx - draw_width / 2.0,
-				icon_cy - draw_height / 2.0);
-			cairo_scale(cr, scale, scale);
-			cairo_set_source_surface(cr, surface, 0, 0);
-			cairo_pattern_set_filter(cairo_get_source(cr),
-				CAIRO_FILTER_GOOD);
-			cairo_paint(cr);
-			cairo_restore(cr);
-		}
-	} else {
-		cairo_new_sub_path(cr);
-		cairo_arc(cr, icon_cx, icon_cy, icon_size / 2.0,
-			0, 2 * M_PI);
-		launcher_set_color(cr, launcher_color_for_text(item->name),
-			0.92);
-		cairo_fill(cr);
-
-		char initials[3];
-		launcher_initials(item->name, initials);
-		launcher_set_font(cr, icon_size * 0.32, true);
-		launcher_set_color(cr, 0xffffff, 0.96);
-		cairo_text_extents(cr, initials, &extents);
-		cairo_move_to(cr,
-			icon_cx - extents.x_advance / 2.0,
-			icon_cy - extents.height / 2.0 -
-				extents.y_bearing);
-		cairo_show_text(cr, initials);
-	}
-
 	if (launcher->mode == NIDE_LAUNCHER_APPS && item->count == 1) {
 		double dot_x = icon_x + icon_size - 3;
 		double dot_y = icon_y + 3;
@@ -3410,12 +4051,17 @@ static void launcher_init(struct nide_server *server) {
 static void launcher_open(struct nide_server *server) {
 	struct nide_launcher *launcher = &server->launcher;
 	if (launcher->open) {
-		launcher_close(server);
+		/*
+		 * Super+Tab is an open action, not a toggle. Keeping the
+		 * launcher open also avoids closing it by accident while the
+		 * user reaches for the switcher keys.
+		 */
 		return;
 	}
 
 	launcher_load_apps(server);
 	launcher->open = true;
+	launcher->switcher_active = false;
 	launcher->query[0] = '\0';
 	launcher->scroll = 0;
 	launcher->selected = 0;
@@ -3444,6 +4090,7 @@ static void launcher_close(struct nide_server *server) {
 	}
 
 	launcher->open = false;
+	launcher->switcher_active = false;
 	launcher->scrollbar_dragging = false;
 	wlr_scene_node_set_enabled(&server->launcher_tree->node, false);
 	wlr_scene_buffer_set_buffer(server->launcher_scene_buffer, NULL);
@@ -3522,7 +4169,101 @@ static void launcher_activate_selected(struct nide_server *server) {
 	spawn_command(command);
 }
 
-static bool launcher_is_toggle_combo(struct nide_server *server,
+static int launcher_focused_index(struct nide_server *server) {
+	struct nide_launcher *launcher = &server->launcher;
+	if (server->focused == NULL) {
+		return -1;
+	}
+
+	for (int i = 0; i < launcher->nfiltered; i++) {
+		struct nide_launcher_item *item =
+			&launcher->items[launcher->filtered[i]];
+		if (item->toplevel == server->focused) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void launcher_switcher_cycle(struct nide_server *server,
+		int direction, bool from_focus) {
+	struct nide_launcher *launcher = &server->launcher;
+	int count = launcher->nfiltered;
+	if (count <= 0) {
+		return;
+	}
+
+	int current = from_focus ? launcher_focused_index(server) : -1;
+	if (current < 0) {
+		current = launcher->selected;
+	}
+	if (current < 0) {
+		current = 0;
+	}
+
+	int next = current;
+	if (count > 1) {
+		next = current + direction;
+		if (next < 0) {
+			next = count - 1;
+		} else if (next >= count) {
+			next = 0;
+		}
+	}
+
+	launcher_select(server, next);
+	launcher_render(server);
+}
+
+static void launcher_switcher_step(struct nide_server *server,
+		int direction) {
+	struct nide_launcher *launcher = &server->launcher;
+	if (direction == 0) {
+		direction = 1;
+	}
+
+	if (!launcher->open) {
+		if (!launcher_has_windows(server)) {
+			return;
+		}
+		launcher_open(server);
+		if (!launcher->open) {
+			return;
+		}
+
+		launcher->switcher_active = true;
+		launcher_switcher_cycle(server, direction, true);
+		return;
+	}
+
+	if (launcher->mode != NIDE_LAUNCHER_WINDOWS) {
+		launcher_set_mode(server, NIDE_LAUNCHER_WINDOWS);
+		launcher->switcher_active = launcher->nfiltered > 0;
+		launcher_switcher_cycle(server, direction, true);
+		return;
+	}
+
+	bool was_active = launcher->switcher_active;
+	launcher->switcher_active = launcher->nfiltered > 0;
+	launcher_switcher_cycle(server, direction, !was_active);
+}
+
+static void launcher_switcher_finish(struct nide_server *server) {
+	struct nide_launcher *launcher = &server->launcher;
+	if (!launcher->open) {
+		launcher->switcher_active = false;
+		return;
+	}
+
+	launcher->switcher_active = false;
+	if (launcher->nfiltered > 0) {
+		launcher_activate_selected(server);
+	} else {
+		launcher_close(server);
+	}
+}
+
+static bool launcher_is_launcher_combo(struct nide_server *server,
 		xkb_keysym_t sym, uint32_t modifiers) {
 	uint32_t mods = modifiers & NIDE_MOD_MASK;
 	for (int i = 0; i < server->config.nbinds; i++) {
@@ -3530,13 +4271,11 @@ static bool launcher_is_toggle_combo(struct nide_server *server,
 		if (bind->action != NIDE_ACTION_LAUNCHER) {
 			continue;
 		}
-		if (bind->mods == mods &&
-				xkb_keysym_to_lower(bind->sym) ==
-				xkb_keysym_to_lower(sym)) {
+		if (bind->mods == mods && keysym_matches_bind(bind->sym, sym)) {
 			return true;
 		}
 	}
-	return mods == WLR_MODIFIER_LOGO && sym == XKB_KEY_Tab;
+	return mods == WLR_MODIFIER_LOGO && keysym_is_tab(sym);
 }
 
 static void launcher_query_backspace(struct nide_server *server) {
@@ -3603,8 +4342,14 @@ static void launcher_handle_key(struct nide_server *server,
 	uint32_t modifiers =
 		wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
 
-	if (launcher_is_toggle_combo(server, sym, modifiers)) {
-		launcher_close(server);
+	if (keysym_is_tab(sym) && (modifiers & WLR_MODIFIER_ALT) != 0) {
+		launcher_switcher_step(server,
+			(modifiers & WLR_MODIFIER_SHIFT) != 0 ? -1 : 1);
+		return;
+	}
+
+	if (launcher_is_launcher_combo(server, sym, modifiers)) {
+		server->launcher.switcher_active = false;
 		return;
 	}
 
@@ -3617,6 +4362,7 @@ static void launcher_handle_key(struct nide_server *server,
 		launcher_activate_selected(server);
 		return;
 	case XKB_KEY_Tab:
+	case XKB_KEY_ISO_Left_Tab:
 		launcher_set_mode(server,
 			server->launcher.mode == NIDE_LAUNCHER_WINDOWS ?
 				NIDE_LAUNCHER_APPS : NIDE_LAUNCHER_WINDOWS);
@@ -3770,6 +4516,7 @@ static void launcher_handle_motion(struct nide_server *server) {
 static void launcher_handle_click(struct nide_server *server,
 		uint32_t button) {
 	struct nide_launcher *launcher = &server->launcher;
+	launcher->switcher_active = false;
 	double local_x = server->cursor->x - launcher->panel.x;
 	double local_y = server->cursor->y - launcher->panel.y;
 
@@ -3842,9 +4589,16 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 	wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
 	wlr_seat_keyboard_notify_modifiers(server->seat,
 		&keyboard->wlr_keyboard->modifiers);
+
+	if (server->launcher.open && server->launcher.switcher_active &&
+			(wlr_keyboard_get_modifiers(keyboard->wlr_keyboard) &
+				WLR_MODIFIER_ALT) == 0) {
+		launcher_switcher_finish(server);
+	}
 }
 
-static void run_bind(struct nide_server *server, struct nide_bind *bind) {
+static void run_bind(struct nide_server *server, struct nide_bind *bind,
+		uint32_t modifiers) {
 	switch (bind->action) {
 	case NIDE_ACTION_SPAWN:
 		spawn_command(bind->command);
@@ -3870,6 +4624,10 @@ static void run_bind(struct nide_server *server, struct nide_bind *bind) {
 	case NIDE_ACTION_LAUNCHER:
 		launcher_open(server);
 		break;
+	case NIDE_ACTION_SWITCHER:
+		launcher_switcher_step(server,
+			(modifiers & WLR_MODIFIER_SHIFT) != 0 ? -1 : 1);
+		break;
 	case NIDE_ACTION_QUIT:
 		wl_display_terminate(server->display);
 		break;
@@ -3885,21 +4643,30 @@ static bool handle_keybinding(struct nide_server *server, xkb_keysym_t sym,
 		if (bind->mods != mods) {
 			continue;
 		}
-		if (xkb_keysym_to_lower(bind->sym) != xkb_keysym_to_lower(sym)) {
+		if (!keysym_matches_bind(bind->sym, sym)) {
 			continue;
 		}
-		run_bind(server, bind);
+		run_bind(server, bind, modifiers);
 		return true;
 	}
 
 	/*
-	 * Keep the launcher reachable for existing configs that were written
-	 * before the "launcher" action existed.
+	 * Keep the window switcher and launcher reachable for existing
+	 * configs that were written before these actions existed.
 	 */
-	if (mods == WLR_MODIFIER_LOGO &&
-			xkb_keysym_to_lower(sym) == XKB_KEY_Tab) {
-		launcher_open(server);
-		return true;
+	if (keysym_is_tab(sym)) {
+		if (mods == WLR_MODIFIER_ALT) {
+			launcher_switcher_step(server, 1);
+			return true;
+		}
+		if (mods == (WLR_MODIFIER_ALT | WLR_MODIFIER_SHIFT)) {
+			launcher_switcher_step(server, -1);
+			return true;
+		}
+		if (mods == WLR_MODIFIER_LOGO) {
+			launcher_open(server);
+			return true;
+		}
 	}
 	return false;
 }
@@ -4206,6 +4973,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 static void output_destroy(struct wl_listener *listener, void *data) {
 	struct nide_output *output = wl_container_of(listener, output, destroy);
 
+	wallpaper_output_destroy(output);
 	wl_list_remove(&output->frame.link);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
@@ -4217,6 +4985,11 @@ static void output_layout_change(struct wl_listener *listener, void *data) {
 	struct nide_server *server =
 		wl_container_of(listener, server, output_layout_change);
 	struct nide_toplevel *toplevel;
+	struct nide_output *output;
+
+	wl_list_for_each(output, &server->outputs, link) {
+		wallpaper_output_update(server, output);
+	}
 
 	wl_list_for_each(toplevel, &server->toplevels, link) {
 		if (toplevel->state != NIDE_TOPLEVEL_FLOATING) {
@@ -4268,6 +5041,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 		wlr_scene_output_create(server->scene, wlr_output);
 	wlr_scene_output_layout_add_output(server->scene_layout,
 		layout_output, scene_output);
+	wallpaper_output_create(server, output);
 
 	if (wlr_output_is_x11(wlr_output)) {
 		wlr_x11_output_set_title(wlr_output, "NIDE");
@@ -4626,6 +5400,7 @@ static const char *action_name(enum nide_action action) {
 	case NIDE_ACTION_MAXIMIZE: return "maximize";
 	case NIDE_ACTION_FULLSCREEN: return "fullscreen";
 	case NIDE_ACTION_LAUNCHER: return "launcher";
+	case NIDE_ACTION_SWITCHER: return "switcher";
 	case NIDE_ACTION_QUIT: return "quit";
 	}
 	return "?";
@@ -4730,6 +5505,16 @@ int main(int argc, char *argv[]) {
 	if (check_only) {
 		printf("Config: %s\n", have_config ? config_path : "(default)");
 		printf("Maximize margin: %d\n", config.maximize_margin);
+		printf("Wallpaper color: #%02x%02x%02x%02x\n",
+			(int)(config.wallpaper.color[0] * 255.0 + 0.5),
+			(int)(config.wallpaper.color[1] * 255.0 + 0.5),
+			(int)(config.wallpaper.color[2] * 255.0 + 0.5),
+			(int)(config.wallpaper.color[3] * 255.0 + 0.5));
+		if (config.wallpaper.image[0] != '\0') {
+			printf("Wallpaper image: %s (fit: %s)\n",
+				config.wallpaper.image,
+				wallpaper_fit_name(config.wallpaper.fit));
+		}
 		print_bindings(&config);
 		return 0;
 	}
@@ -4795,6 +5580,7 @@ int main(int argc, char *argv[]) {
 	server.scene = wlr_scene_create();
 	server.scene_layout = wlr_scene_attach_output_layout(server.scene,
 		server.output_layout);
+	wallpaper_init(&server);
 	drag_overlay_init(&server);
 	launcher_init(&server);
 
@@ -4913,6 +5699,21 @@ int main(int argc, char *argv[]) {
 	server.launcher.apps = NULL;
 	server.launcher.napps = 0;
 	server.launcher.appcap = 0;
+
+	if (server.wallpaper_image != NULL) {
+		cairo_surface_destroy(server.wallpaper_image);
+		server.wallpaper_image = NULL;
+	}
+
+	/*
+	 * The scene tree owns the background nodes. Clear the pointers before
+	 * destroying it so a later output-destroy event cannot free them again.
+	 */
+	struct nide_output *output;
+	wl_list_for_each(output, &server.outputs, link) {
+		output->background_rect = NULL;
+		output->background_image = NULL;
+	}
 
 	wlr_scene_node_destroy(&server.scene->tree.node);
 	wlr_xcursor_manager_destroy(server.cursor_mgr);

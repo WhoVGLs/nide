@@ -25,7 +25,8 @@ It is a good fit if you want a lightweight, fast Wayland environment that is
 easy to customize with Lua.
 
 The project configuration lives in [`config/config.lua`](config/config.lua),
-and the complete guide is in [`docs/manual.md`](docs/manual.md).
+the long-term direction is in [`ROADMAP.md`](ROADMAP.md), and the complete
+guide is in [`docs/manual.md`](docs/manual.md).
 
 ## Features
 
@@ -34,14 +35,20 @@ and the complete guide is in [`docs/manual.md`](docs/manual.md).
 - No compositor-side decorations: no title bar, border, or window buttons.
   Applications are also not asked to draw client-side decorations.
 - Lua keybinding configuration, read from `~/.config/nide/config.lua`.
-- Hot reload: saving the config file updates bindings without a restart.
+- Hot reload: saving the config file updates bindings and wallpaper without a
+  restart.
+- Configurable wallpaper: use a solid color or a PNG image. Images support
+  cover, contain, stretch, center, and tile fitting.
 - `Super+W` opens a terminal, `Super+C` closes the focused window.
 - `Super+Tab` opens the built-in launcher. It has two tabs: **Open Windows**
   switches between running windows, while **All Apps** searches applications
   discovered from XDG `.desktop` files and marks ones that are already running.
   Results are sorted alphabetically and shown as application logos with names in
   a 5-column grid with a side scrollbar, keyboard and mouse navigation, and
-  search.
+  search. **Open Windows** entries show a small window preview with the
+  application icon above it.
+- `Alt+Tab` opens **Open Windows** and cycles through windows. Release `Alt`
+  to focus the selected window; `Alt+Shift+Tab` cycles backwards.
 - `Super+M` maximizes with a configurable margin; `Super+S` toggles fullscreen.
 - Edge snapping with a live preview: while moving a window, drag the pointer to
   the left or right screen edge to preview that half of the screen, or to the
@@ -53,7 +60,8 @@ and the complete guide is in [`docs/manual.md`](docs/manual.md).
 - Application fullscreen requests work, including F11 in browsers and games.
 - `Super+left-click` moves a window, `Super+right-click` resizes it.
 - Clipboard and primary selection (middle-click paste) are supported.
-- One small binary and one C file. Cairo is used only to render the launcher.
+- One small binary and one C file. Cairo is used to render the launcher and
+  wallpaper images.
 
 ## Requirements
 
@@ -136,6 +144,8 @@ nide.bind("super+c", "close")
 nide.bind("super+m", "maximize")
 nide.bind("super+s", "fullscreen")
 nide.bind("super+tab", "launcher")
+nide.bind("alt+tab", "switcher")
+nide.bind("alt+shift+tab", "switcher")
 nide.bind("super+shift+q", "quit")
 ```
 
@@ -149,10 +159,21 @@ nide.bind("super+c", "close")
 nide.bind("super+m", "maximize")
 nide.bind("super+s", "fullscreen")
 nide.bind("super+tab", "launcher")
+nide.bind("alt+tab", "switcher")
+nide.bind("alt+shift+tab", "switcher")
 nide.bind("super+shift+q", "quit")
 
 -- Gap in pixels around maximized and snapped windows. Default: 8.
 nide.maximize_margin = 8
+
+-- Wallpaper: a solid color, a PNG image, or both.
+nide.wallpaper = "#101b2d"
+-- nide.wallpaper = "~/Pictures/wallpaper.png"
+-- nide.wallpaper = {
+--     image = "~/Pictures/wallpaper.png",
+--     color = "#101b2d",
+--     fit = "cover", -- cover, contain, stretch, center, or tile
+-- }
 ```
 
 Format:
@@ -173,7 +194,8 @@ Actions:
 | `close` | — | closes the focused window |
 | `maximize` | — | maximizes with a configurable margin |
 | `fullscreen` | — | toggles fullscreen |
-| `launcher` | — | opens or closes the built-in launcher |
+| `launcher` | — | opens the built-in launcher |
+| `switcher` | — | opens **Open Windows** and cycles windows |
 | `quit` | — | quits the compositor |
 
 `nide.maximize_margin` sets the gap in pixels around maximized windows. It
@@ -184,6 +206,30 @@ maximized and snapped windows.
 ```lua
 nide.maximize_margin = 12
 ```
+
+Wallpaper is set with `nide.wallpaper`:
+
+```lua
+-- Solid color, using #RRGGBB or #RRGGBBAA.
+nide.wallpaper = "#101b2d"
+
+-- PNG image path. A leading ~ is expanded to your home directory,
+-- and relative paths are resolved from the config file's directory.
+nide.wallpaper = "~/Pictures/wallpaper.png"
+
+-- Image with a fallback/letterbox color and a fitting mode.
+nide.wallpaper = {
+    image = "~/Pictures/wallpaper.png",
+    color = "#101b2d",
+    fit = "cover",
+}
+```
+
+The default wallpaper is the solid color `#101b2d`. The `fit` option is
+`cover` by default; `contain`, `stretch`, `center`, and `tile` are also
+available. The color fills areas not covered by the image and is used if the
+image cannot be loaded. Only PNG images are supported. Saving the config
+applies a changed wallpaper immediately.
 
 `nide.log(...)` can be used to print messages from the config:
 
@@ -202,30 +248,37 @@ once after creating a config.
 
 Press `Super+Tab` to open the launcher overlay. It opens in **Open Windows**
 mode when at least one window is running, otherwise in **All Apps** mode.
+`Super+Tab` only opens the launcher; pressing it again leaves the launcher
+open. Use `Esc` or click outside the panel to close it.
 
 - Both tabs show a 5-column grid of application logos and names, sorted
   alphabetically. A scrollbar on the right side shows the current position;
   click or drag it to scroll. The mouse wheel and `Page Up`/`Page Down` also
   scroll.
-- **Open Windows** lists each open window individually. Selecting an entry
-  raises and focuses that window.
+- **Open Windows** lists each open window individually as a small window
+  preview, with the application icon above it, plus the application name and
+  window title. Selecting an entry raises and focuses that window.
 - **All Apps** lists applications found in XDG application directories. It
   runs the application's `.desktop` `Exec` command, using `foot -e` when the
   entry has `Terminal=true`. A small dot marks an application with one open
   window; a numeric badge shows the count when it has more.
+- `Alt+Tab` opens **Open Windows** directly and cycles forward through the
+  entries; `Alt+Shift+Tab` cycles backwards. Release `Alt` to focus the
+  selected window. `Enter` also focuses it immediately.
 - Type to search the current tab's names and window titles. Use the arrow keys
-  to move, `Enter` to open/focus, `Tab` to switch tabs, and `Esc` or
-  `Super+Tab` to close.
+  to move, `Enter` to open/focus, and `Tab` to switch tabs.
 - The panel uses a translucent glass look so the desktop remains visible
   behind it. Applications are shown with their PNG icon from the `.desktop`
   entry when one can be found; otherwise a colored initial is used.
 - Clicking an entry or tab works as expected; clicking outside the panel
   closes the launcher.
 
-The action name is `launcher`, so it can be rebound:
+The action names are `launcher` and `switcher`, so they can be rebound:
 
 ```lua
 nide.bind("super+d", "launcher")
+nide.bind("alt+tab", "switcher")
+nide.bind("alt+shift+tab", "switcher")
 ```
 
 ## Decorations and window behavior
@@ -259,6 +312,7 @@ Consequences:
 - No input method (IME) support.
 - Launcher icons use PNG files from common icon theme locations (hicolor and
   oxygen); applications that only ship SVG icons fall back to colored initials.
+- Wallpaper images must be PNG files.
 - Single output configuration; no manual multi-monitor positioning.
 
 ## Layout
